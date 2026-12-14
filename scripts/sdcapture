@@ -1,0 +1,69 @@
+#!/bin/bash
+# Reliable EV7 scan-dump capture via the CMM, with completeness verification.
+#
+# Usage: sdcapture <name> [cpu] [--tries N] [--keep-bad]
+#
+# Uses SM 0x050a only (no 0x0503 scan-mode). NOTE: dumping a CPU that is
+# executing can crash the machine; see ev7-state-capture.md section 4.4.
+#
+# Site-specific: assumes smctl from marvel-sm-tools, a TFTP server at $TFTP
+# writing into /tftproot, and on this setup a network namespace "fsltftp"
+# holding that server. Adjust those for your own host.
+#
+# Why the verification: the capture path silently returns partial or empty
+# dumps. Measured 2026-08-12, five captures of one unchanging state came back
+# with per-block fill ranging 2%-19% one-bits, and one pair of captures was
+# 0.32% (essentially empty) while a good capture of the same chip carries
+# 15-28%. An unverified dump is worthless: you cannot tell "the chip is quiet"
+# from "the scan returned nothing".
+set -u
+
+NAME=${1:?usage: sdcapture <name> [cpu] [--tries N] [--keep-bad]}
+CPU=${2:-0}
+TRIES=4
+KEEP_BAD=0
+shift 2 2>/dev/null || shift $#
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tries) TRIES=$2; shift 2 ;;
+        --keep-bad) KEEP_BAD=1; shift ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+done
+
+SMCTL=${SMCTL:-smctl}
+MBM=${MBM:-10.253.0.1}
+TFTP=${TFTP:-10.0.0.200}
+
+# Return route so the tftpd ACK reaches the CMM's source net (10.0.1.x).
+sudo ip netns exec fsltftp ip route replace 10.0.1.0/24 dev macvlan-fsl
+
+for attempt in $(seq 1 "$TRIES"); do
+    F=/tftproot/${NAME}000.sd
+    sudo rm -f "$F"; sudo touch "$F"; sudo chmod 666 "$F"
+
+    sudo "$SMCTL" --mbm "$MBM" scandump \
+        --cpu "$CPU" --tftp "$TFTP" --name "$NAME" >/dev/null 2>&1
+
+    # Wait for the TFTP write to settle rather than sleeping a fixed 6s.
+    last=-1; stable=0
+    for _ in $(seq 1 30); do
+        sz=$(stat -c %s "$F" 2>/dev/null || echo 0)
+        if [ "$sz" = "$last" ] && [ "$sz" -gt 0 ]; then
+            stable=$((stable + 1)); [ "$stable" -ge 2 ] && break
+        else
+            stable=0
+        fi
+        last=$sz; sleep 1
+    done
+
+    if python3 "$(dirname "$0")/sdverify.py" "$F"; then
+        echo "sdcapture: $NAME cpu$CPU OK on attempt $attempt -> $F"
+        exit 0
+    fi
+    echo "sdcapture: attempt $attempt/$TRIES incomplete, retrying" >&2
+    [ "$KEEP_BAD" = 1 ] && sudo cp "$F" "${F%.sd}.bad${attempt}.sd"
+done
+
+echo "sdcapture: FAILED after $TRIES attempts, no complete dump for $NAME cpu$CPU" >&2
+exit 1
